@@ -1,66 +1,97 @@
 # -*- coding: utf-8 -*-
-"""
-PDF 导出模块: 将幻灯片图片目录合并成 PDF 文件
-与 ppt_extractor_gpu.create_pptx 行为保持一致 (仅收集 .jpg, sorted 排序)
-"""
+"""Export slide JPEGs to PDF one page at a time, preserving image resolution."""
 
-import glob
+import io
 import os
+import shutil
+import tempfile
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
+
+from slide_progress import SlideProgress
 
 
-def create_pdf(image_dir: str, output_pdf: str = None) -> str:
-    """
-    将图片目录中的所有图片合并成PDF
-    返回生成的PDF文件路径
-    """
-    # 获取所有图片并排序 (与 create_pptx 一致)
-    images = sorted(glob.glob(os.path.join(image_dir, '*.jpg')))
+def _jpeg_source(path):
+    """Read JPEG metadata without decoding; convert unusual image modes if needed."""
+    with Image.open(path) as source:
+        width, height = source.size
+        if (source.format == 'JPEG' and source.mode in ('RGB', 'L')
+                and source.getexif().get(274, 1) == 1):
+            return width, height, source.mode, Path(path).open('rb')
+        with ImageOps.exif_transpose(source) as oriented:
+            with oriented.convert('RGB') as rgb:
+                encoded = io.BytesIO()
+                rgb.save(encoded, format='JPEG', quality=95)
+                encoded.seek(0)
+                return *rgb.size, 'RGB', encoded
+
+
+def create_pdf(image_dir: str, output_pdf: str = None, progress_callback=None) -> str:
+    """Write sorted JPEGs as PDF pages and replace the destination only on success."""
+    images = sorted(Path(image_dir).glob('*.jpg'))
     if not images:
-        print(f"未找到图片: {image_dir}")
-        return None
-
-    # 确定输出文件名
-    if output_pdf is None:
-        dir_name = Path(image_dir).name
-        output_pdf = os.path.join(os.path.dirname(image_dir), f"{dir_name}.pdf")
-
-    print(f"\n=== 生成PDF ===\n  图片数量: {len(images)}")
-
-    # 逐个打开图片, 用完及时 close, 避免大目录句柄耗尽
-    # 2026-10-20 codex复核：原实现把全部页面以原生分辨率 RGB 驻留内存
-    # （300张1080p 峰值约 1.7GiB，弱机 OOM/换页卡死）。PDF 供阅读不需要
-    # 原生分辨率——统一降采样到最长边 1600 再驻留，峰值降约一个数量级。
-    MAX_SIDE = 1600
-    first_img = None
-    append_imgs = []
+        raise ValueError(f'未找到可导出的课件图片: {image_dir}')
+    folder = Path(image_dir)
+    output = Path(output_pdf) if output_pdf is not None else folder.parent / (folder.name + '.pdf')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    progress = SlideProgress(progress_callback)
+    progress.update('生成PDF', 0, len(images), f'0/{len(images)} 页', span=(0, 98), force=True)
+    print(f'\n=== 生成PDF ===\n  图片数量: {len(images)}', flush=True)
+    temp = None
     try:
-        for img_path in images:
-            img = Image.open(img_path).convert('RGB')
-            if max(img.size) > MAX_SIDE:
-                img.thumbnail((MAX_SIDE, MAX_SIDE), Image.LANCZOS)
-            if first_img is None:
-                first_img = img
-            else:
-                append_imgs.append(img)
+        with tempfile.NamedTemporaryFile(mode='w+b', dir=output.parent,
+                                         prefix=output.name + '.', suffix='.tmp', delete=False) as pdf:
+            temp = Path(pdf.name)
+            offsets = [0] * (3 + 3 * len(images))
 
-        first_img.save(output_pdf, save_all=True, append_images=append_imgs, resolution=150)
+            def write(value):
+                pdf.write(value.encode('ascii'))
+
+            def obj(number, body):
+                offsets[number] = pdf.tell()
+                write(f'{number} 0 obj\n{body}\nendobj\n')
+
+            pdf.write(b'%PDF-1.4\n%\xe2\xe3\xcf\xd3\n')
+            obj(1, '<< /Type /Catalog /Pages 2 0 R >>')
+            kids = ' '.join(f'{3 + i * 3} 0 R' for i in range(len(images)))
+            obj(2, f'<< /Type /Pages /Count {len(images)} /Kids [{kids}] >>')
+            for i, image in enumerate(images):
+                width, height, mode, source = _jpeg_source(image)
+                with source:
+                    page, raster, content = 3 + i * 3, 4 + i * 3, 5 + i * 3
+                    page_width, page_height = width * 72 / 150, height * 72 / 150
+                    box = f'{page_width:.4f} {page_height:.4f}'
+                    obj(page, f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {box}] '
+                        f'/Resources << /XObject << /Im0 {raster} 0 R >> >> /Contents {content} 0 R >>')
+                    source.seek(0, os.SEEK_END)
+                    length = source.tell()
+                    source.seek(0)
+                    colors = '/DeviceGray' if mode == 'L' else '/DeviceRGB'
+                    offsets[raster] = pdf.tell()
+                    write(f'{raster} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} '
+                          f'/Height {height} /ColorSpace {colors} /BitsPerComponent 8 '
+                          f'/Filter /DCTDecode /Length {length} >>\nstream\n')
+                    shutil.copyfileobj(source, pdf, length=1024 * 1024)
+                    write('\nendstream\nendobj\n')
+                    commands = f'q\n{page_width:.4f} 0 0 {page_height:.4f} 0 0 cm\n/Im0 Do\nQ\n'
+                    obj(content, f'<< /Length {len(commands)} >>\nstream\n{commands}endstream')
+                progress.update('生成PDF', i + 1, len(images), f'{i + 1}/{len(images)} 页', span=(0, 98))
+
+            xref = pdf.tell()
+            write(f'xref\n0 {len(offsets)}\n0000000000 65535 f \n')
+            for offset in offsets[1:]:
+                write(f'{offset:010d} 00000 n \n')
+            write(f'trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n')
+        progress.update('保存PDF', 0, 1, f'{len(images)} 页，正在保存', span=(98, 100), force=True)
+        temp.replace(output)
+        temp = None
+        progress.update('保存PDF', 1, 1, f'{len(images)} 页，保存完成', span=(98, 100), force=True)
     finally:
-        for img in append_imgs:
-            try:
-                img.close()
-            except Exception:
-                pass
-        if first_img is not None:
-            first_img.close()
-
-    size_mb = os.path.getsize(output_pdf) / (1024 * 1024)
-    print(f"PDF已保存: {output_pdf}")
-    print(f"文件大小: {size_mb:.2f} MB")
-
-    return output_pdf
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+    print(f'PDF已保存: {output}\n文件大小: {output.stat().st_size / 1024 ** 2:.2f} MB', flush=True)
+    return str(output)
 
 
 if __name__ == '__main__':

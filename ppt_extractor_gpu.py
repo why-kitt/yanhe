@@ -416,12 +416,13 @@ def extract_slides(video_path: str,
                    similarity_threshold: float = SIMILARITY_THRESHOLD,
                    engine: str = "ts_parallel_native",
                    profile: str = "balanced",
-                   config=None,segments=None) -> int:
+                   config=None,segments=None,progress_callback=None) -> int:
     """
     主函数：从视频中提取幻灯片
     返回保存的幻灯片数量
 
-    engine="stable"（默认）：稳定段取帧、全局去重、写字合并与视频去抖。
+    engine="ts_parallel_native"（默认）：并行解码，稳定段取帧、全局页面匹配与书写/动画合并。
+    engine="stable"：相同检测与去重逻辑，使用单条解码管线。
     profile="fast|balanced|thorough"；config 可覆盖 slide_pipeline.SlideConfig。
     旧阈值参数继续作用于 fused/legacy；stable 的阈值由 profile/config 管理。
     engine="fused"：兼容融合算子（一次解码完成检测+去重，详见
@@ -432,7 +433,7 @@ def extract_slides(video_path: str,
         if not Path(video_path).is_file():
             return 0
         from slide_pipeline import extract_stable
-        return extract_stable(video_path, output_dir, profile, config,engine,segments)
+        return extract_stable(video_path, output_dir, profile, config,engine,segments,progress_callback)
     if engine not in ("fused", "legacy"):
         raise ValueError(f"Unknown extraction engine: {engine}")
     if engine == "legacy":
@@ -556,7 +557,7 @@ def extract_slides_legacy(video_path: str,
     return saved_count
 
 
-def create_pptx(image_dir: str, output_pptx: str = None) -> str:
+def create_pptx(image_dir: str, output_pptx: str = None, progress_callback=None) -> str:
     """
     将图片目录中的所有图片合并成PPT
     返回生成的PPT文件路径
@@ -579,6 +580,9 @@ def create_pptx(image_dir: str, output_pptx: str = None) -> str:
         output_pptx = os.path.join(os.path.dirname(image_dir), f"{dir_name}.pptx")
     
     print(f"\n=== 生成PPT ===\n  图片数量: {len(images)}")
+    from slide_progress import SlideProgress
+    progress = SlideProgress(progress_callback)
+    progress.update('生成PPT',0,len(images),f'0/{len(images)} 页',span=(0,95),force=True)
     
     # 创建PPT (16:9)
     prs = Presentation()
@@ -586,12 +590,15 @@ def create_pptx(image_dir: str, output_pptx: str = None) -> str:
     prs.slide_height = Inches(9)
     
     # 添加每张图片为一页幻灯片
-    for img_path in tqdm(images, desc="生成PPT", unit="页"):
+    for i,img_path in enumerate(tqdm(images, desc="生成PPT", unit="页"),1):
         slide = prs.slides.add_slide(prs.slide_layouts[6])  # 空白布局
         slide.shapes.add_picture(img_path, Inches(0), Inches(0), width=Inches(16), height=Inches(9))
+        progress.update('生成PPT',i,len(images),f'{i}/{len(images)} 页',span=(0,95))
     
     # 保存
+    progress.update('保存PPT',0,1,f'{len(images)} 页，正在打包',span=(95,100),force=True)
     prs.save(output_pptx)
+    progress.update('保存PPT',1,1,f'{len(images)} 页，保存完成',span=(95,100),force=True)
     file_size = os.path.getsize(output_pptx) / 1024 / 1024
     print(f"  PPT已保存: {output_pptx} ({file_size:.2f} MB)")
     
@@ -600,7 +607,7 @@ def create_pptx(image_dir: str, output_pptx: str = None) -> str:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="PPT/幻灯片提取器 - GPU加速版本",
+        description="课件提取器 - 默认导出 PDF",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
@@ -618,21 +625,21 @@ def main():
     parser.add_argument('-s', '--similarity', type=float, default=SIMILARITY_THRESHOLD,
                         help=f'相似度阈值 (默认: {SIMILARITY_THRESHOLD})')
     parser.add_argument('-p', '--pptx', action='store_true',
-                        help='同时生成PPT文件')
+                        help='额外生成 PPTX 文件（默认仅导出 PDF）')
     parser.add_argument('--profile', choices=['fast', 'balanced', 'thorough'], default='balanced')
     parser.add_argument('--engine', choices=['ts_parallel_native','stable', 'fused', 'legacy'], default='ts_parallel_native')
     
     args = parser.parse_args()
     
     print("=" * 60)
-    print("PPT/幻灯片提取器 - GPU加速版本")
+    print("课件提取器 - PDF 导出")
     print("=" * 60)
     print(f"视频: {args.video}")
     print(f"输出目录: {args.output}")
     print(f"场景阈值: {args.threshold}")
     print(f"最小间隔: {args.min_interval}s")
     print(f"相似度阈值: {args.similarity}")
-    print(f"生成PPT: {'是' if args.pptx else '否'}")
+    print("生成PDF: 是")
     print("=" * 60)
     
     count = extract_slides(
@@ -645,7 +652,12 @@ def main():
         profile=args.profile,
     )
     
-    # 如果需要生成PPT
+    if count > 0:
+        from pdf_export import create_pdf
+        if not create_pdf(args.output):
+            return 1
+
+    # Explicit compatibility option for existing scripts.
     if count > 0 and args.pptx:
         create_pptx(args.output)
     

@@ -52,6 +52,7 @@ ffprobe.exe
 # 实验 / 临时（限根目录；legacy 目录内显式放行）
 test_*.py
 *_test.py
+!tests/test_*.py
 example_usage.py
 create_release*.py
 /_*.py

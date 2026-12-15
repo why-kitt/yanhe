@@ -4,19 +4,25 @@ The decoder emits small frames; a streaming state machine keeps stable content,
 collapses additive builds, and bounds moving-video output. Full-size decoding is
 done only for retained pages. GPU/keyframe/segment modes are opt-in experiments.
 """
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, asdict, replace
 from pathlib import Path
 import json
+import hashlib
 import subprocess
 import time
 import threading
 import queue
 import re
 from collections import deque
+from functools import lru_cache
 import cv2
 import numpy as np
-from screen_content import content_box,content_pair,clean_delta,classify,context_equal,number_changed,heading_equal,OTHER_DIR
+from screen_content import AnalysisFrame,content_box,content_pair,clean_delta,classify,context_equal,number_changed,heading_equal,page_marker,markers_equal,OTHER_DIR
+from slide_matcher import PageIndex
+from slide_progress import SlideProgress, clock_text
+
+PIPELINE_VERSION = 6
 
 try:
     from app_paths import ffmpeg_path, ffprobe_path
@@ -63,7 +69,7 @@ class SlideConfig:
     filter_threads: int = 1
     seek_workers: int = 4
     jpeg_quality: int = 95
-    scale_flags: str = "fast_bilinear"
+    scale_flags: str = "area"
     sample_mode: str = "grid"
     sample_epsilon: float = .0001
     decoder: str = "cpu"
@@ -104,10 +110,20 @@ class SlideConfig:
     class_taskbar_height: float = .15
     class_taskbar_level: int = 100
     class_taskbar_fraction: float = .28
+    class_taskbar_min_height: float = .035
+    class_blank_margin: float = .03
     context_title_height: float = .20
     context_change_fraction: float = .18
     native_workers: int = 4
     native_chunk_seconds: float = 20.0
+    match_coarse_mad: float = 18.0
+    match_min_body_ink: float = .002
+    match_erased_fraction: float = .00004
+    match_ink_retention: float = .995
+    match_max_added_fraction: float = .30
+    match_local_region_fraction: float = .25
+    footer_detail: bool = True
+    color_annotations: bool = True
     video_min_seconds: float = 8.0
     video_motion_fraction: float = .12
     video_high_rate: float = .80
@@ -220,12 +236,31 @@ def thumbnails(path, cfg, start=None, end=None, stats=None,video_info=None,phase
         pass
     else:
         vf=f"fps={cfg.fps},"+vf
-    vf+=",showinfo"
-    cmd += ["-filter_threads", str(cfg.filter_threads), "-vf", vf,"-fps_mode","passthrough",
-            "-threads", "1", "-f", "rawvideo", "-"]
+    color=cfg.color_annotations and cfg.decoder!='cuda'
+    if color:
+        vf=vf.replace('format=gray','format=bgr24')
+    if cfg.footer_detail:
+        # Preserve readable page-number detail without decoding full-size
+        # images in Python. Selection happens before the two small branches.
+        # CUDA's download chain is different; detail sampling uses CPU only.
+        if cfg.decoder!='cuda':
+            selection=vf[:vf.index('scale=')]
+            scaled=vf[vf.index('scale='):]
+            vf=(selection+'split=2[canvas][footer];[canvas]'+scaled+
+                '[small];[footer]crop=iw*0.16:ih*0.08:iw*0.84:ih*0.92,'+
+                f'scale={w}:48:flags=area,format={"bgr24" if color else "gray"}[detail];[small][detail]vstack=inputs=2,showinfo')
+        else:
+            vf+=',showinfo'
+    else:
+        vf+=",showinfo"
+    cmd += ["-filter_complex_threads",str(cfg.filter_threads),"-filter_complex",vf,"-fps_mode","passthrough",
+            "-threads", "1", "-pix_fmt","bgr24" if color else "gray", "-f", "rawvideo", "-"]
     if stats is not None:
         stats.setdefault("decode_commands", []).append(cmd)
-    frame_bytes = w*h
+    has_footer=cfg.footer_detail and cfg.decoder!='cuda'
+    output_h=h+48 if has_footer else h
+    channels=3 if color else 1
+    frame_bytes = w*output_h*channels
     # Drain stderr concurrently and pair each small frame with its real source
     # PTS. Ordinal/fps timestamps can choose the wrong frame in VFR animations.
     # 2026-10-20: 隐藏 ffmpeg 控制台——弱机上导出期间弹出的黑色控制台窗口
@@ -256,12 +291,22 @@ def thumbnails(path, cfg, start=None, end=None, stats=None,video_info=None,phase
                 break
             if len(b) % frame_bytes:
                 raise RuntimeError("Truncated thumbnail stream")
-            a = np.frombuffer(b, np.uint8).reshape(-1,h,w)
+            a = np.frombuffer(b, np.uint8).reshape((-1,output_h,w,3) if color else (-1,output_h,w))
             for f in a:
                 pts=times.get(timeout=60)
                 if pts is None:
                     raise RuntimeError('Missing thumbnail PTS: '+''.join(errors)[-4000:])
-                yield (start or 0) + pts, f
+                if color:
+                    canvas=f[:h]
+                    bgr=canvas.astype(np.int16)
+                    blue,green,red=(bgr[:,:,c] for c in range(3))
+                    ink=((red>110)&(red-green>40)&(red-blue>40))|((blue>110)&(blue-green>40)&(blue-red>40))
+                    gray=cv2.cvtColor(canvas,cv2.COLOR_BGR2GRAY)
+                    footer=cv2.cvtColor(f[h:],cv2.COLOR_BGR2GRAY) if has_footer else None
+                    frame=AnalysisFrame(gray,footer,ink)
+                else:
+                    frame=AnalysisFrame(f[:h],f[h:]) if has_footer else f
+                yield (start or 0) + pts, frame
                 n += 1
         rc = p.wait()
         if rc:
@@ -319,9 +364,15 @@ def masked(gray, masks):
     if not masks:
         return gray
     a = gray.copy()
+    if getattr(a,'annotations',None) is not None:
+        a.annotations=a.annotations.copy()
     h,w = a.shape
     for x0,y0,x1,y1 in masks:
         a[int(y0*h):int(y1*h),int(x0*w):int(x1*w)] = 255
+        if getattr(a,'annotations',None) is not None:
+            a.annotations[int(y0*h):int(y1*h),int(x0*w):int(x1*w)]=False
+        if getattr(a,'footer',None) is not None and x1>.84 and y1>.92:
+            a.footer=None;a._marker_cache=None
     return a
 
 
@@ -331,12 +382,37 @@ def metrics(a,b,cfg):
 
 
 def same_page(a,b,cfg):
-    # Hash is a gate; pixel evidence must ALSO support equality. Similar-layout
-    # slides with one changed equation must survive.
+    # Strict pixel evidence after cursor suppression. PageIndex handles tolerant
+    # build/revisit matching separately; a small changed equation must survive.
+    if np.array_equal(a,b):return True
     d,protected=clean_delta(a,b,cfg)
     if protected:return False
     mad,frac = float(d.mean()),float((d>cfg.pixel_delta).mean())
-    return mad <= cfg.duplicate_mad and frac <= cfg.duplicate_frac and not block_change(a,b,cfg)
+    return mad <= cfg.duplicate_mad and frac <= cfg.duplicate_frac and not _delta_block_change(d,cfg)
+
+
+@lru_cache(maxsize=32)
+def _tile_layout(shape, grid):
+    h,w=shape
+    def edges(n):
+        count=min(grid,n)
+        q,r=divmod(n,count)
+        return np.r_[0,np.cumsum(np.full(count,q)+ (np.arange(count)<r))]
+    ys,xs=edges(h),edges(w)
+    return ys,xs,np.diff(ys)[:,None]*np.diff(xs)[None,:]
+
+
+def _delta_block_change(d,cfg):
+    if not np.any(d):return False
+    ys,xs,areas=_tile_layout(d.shape,cfg.tile_grid)
+    def sums(a):
+        integral=cv2.integral(a)
+        return (integral[ys[1:,None],xs[None,1:]]
+                -integral[ys[:-1,None],xs[None,1:]]
+                -integral[ys[1:,None],xs[None,:-1]]
+                +integral[ys[:-1,None],xs[None,:-1]])
+    return bool(np.any(sums(d)>cfg.tile_mad*areas)
+                or np.any(sums((d>cfg.pixel_delta).astype(np.uint8))>cfg.tile_frac*areas))
 
 
 def block_change(a,b,cfg):
@@ -346,15 +422,10 @@ def block_change(a,b,cfg):
     with image size; broad/long ink and persistent footer edits remain evidence.
     Stability uses the same veto so small real edits reach commit in the first place.
     """
+    if np.array_equal(a,b):return False
     d,protected=clean_delta(a,b,cfg)
     if protected:return True
-    if not d.any():return False
-    for ys in np.array_split(np.arange(d.shape[0]),min(cfg.tile_grid,d.shape[0])):
-        for xs in np.array_split(np.arange(d.shape[1]),min(cfg.tile_grid,d.shape[1])):
-            part=d[ys[0]:ys[-1]+1,xs[0]:xs[-1]+1]
-            if part.mean()>cfg.tile_mad or (part>cfg.pixel_delta).mean()>cfg.tile_frac:
-                return True
-    return False
+    return _delta_block_change(d,cfg)
 
 
 def additive_build(a,b,cfg):
@@ -388,16 +459,15 @@ def additive_build(a,b,cfg):
             and title_frac <= cfg.title_frac)
 
 
-def _detect_stream(stream, cfg, stats=None):
+def _detect_stream(stream, cfg, stats=None, progress=None, duration=0):
     """Streaming stable-run detector; bounded memory independent of video length."""
-    pages = []
-    page_thumbs = []
-    hashes = []
+    index = PageIndex(cfg,same_page)
     run_a = None
     run_start = run_end = 0
     motion_start = None
     motion_last = None
     motion_first = None
+    motion_best = None
     suppression = {"global_duplicates":0,"builds_replaced":0,"small_changes":0,"motion_segments":0,"fades_suppressed":0}
     masks = list(cfg.masks)
     corner_votes = np.zeros(4,dtype=np.int32)
@@ -412,59 +482,31 @@ def _detect_stream(stream, cfg, stats=None):
     context_best=None
     motion_sign=None
     motion_active=motion_reversals=0
+    candidates=sample_count=0
+    context_states=[]
+    context_repeated=False
+    context_graphical=False
 
     def context_same(a,b):
         return context_equal(a,b,cfg)
 
     def close_context():
-        if (motion_context is not None and context_changes>=cfg.local_motion_changes
+        if (motion_context is not None and (context_repeated or context_graphical)
+                and context_changes>=cfg.local_motion_changes
                 and context_end-context_start>=cfg.motion_seconds):
             local_motion.append((context_start,context_end,motion_context.copy(),context_best))
 
     def commit(a, t, start, end, kind="stable"):
-        if page_thumbs:
-            mad,frac = metrics(page_thumbs[-1],a,cfg)
-            if same_page(page_thumbs[-1],a,cfg):
-                suppression["small_changes"] += 1
-                return
-            if additive_build(page_thumbs[-1],a,cfg):
-                page_thumbs[-1] = a.copy()
-                hashes[-1] = phash_bits(a)
-                pages[-1].update(timestamp=t,start=start,end=end,kind="build_final",
-                    _thumb=a.copy(),
-                    reference_thumb=cv2.resize(a,(32,18),interpolation=cv2.INTER_AREA).tobytes().hex())
-                suppression["builds_replaced"] += 1
-                return
-        hs = phash_bits(a)
-        for i,old_h in enumerate(hashes):
-            # Builds may be interrupted by a brief slide revisit. Replace older
-            # incomplete states too; revisiting a subset of the final page adds
-            # no useful new output.
-            hh=max(1,round(a.shape[0]*cfg.motion_context_height))
-            cmad,cfrac=metrics(page_thumbs[i][:hh],a[:hh],cfg)
-            if cmad<=cfg.stable_mad and cfrac<=cfg.motion_context_frac:
-                if additive_build(page_thumbs[i],a,cfg):
-                    page_thumbs[i]=a.copy()
-                    hashes[i]=hs
-                    pages[i].update(timestamp=t,start=start,end=end,kind="build_final",
-                        _thumb=a.copy(),
-                        reference_thumb=cv2.resize(a,(32,18),interpolation=cv2.INTER_AREA).tobytes().hex())
-                    suppression["builds_replaced"]+=1
-                    return
-                if additive_build(a,page_thumbs[i],cfg):
-                    suppression["global_duplicates"]+=1
-                    return
-            if (hamming(hs,old_h) <= cfg.hash_distance or metrics(page_thumbs[i],a,cfg)[0]<=cfg.revisit_pixel_gate) and same_page(page_thumbs[i],a,cfg):
-                suppression["global_duplicates"] += 1
-                return
-        pages.append({"timestamp":float(t),"start":float(start),"end":float(end),"first_seen":float(start),"kind":kind,"_thumb":a.copy(),
+        nonlocal candidates
+        candidates+=1
+        index.add({"timestamp":float(t),"start":float(start),"end":float(end),"first_seen":float(start),"kind":kind,"_thumb":a.copy(),
                       "reference_thumb":cv2.resize(a,(32,18),interpolation=cv2.INTER_AREA).tobytes().hex()})
-        page_thumbs.append(a.copy())
-        hashes.append(hs)
 
     def flush_run():
         if run_a is not None and run_end-run_start+1/cfg.fps >= cfg.stable_seconds:
-            commit(run_a,(run_start+run_end)/2,run_start,run_end)
+            # The representative is this observed frame. A midpoint can be an
+            # entirely different animation state between two equal samples.
+            commit(run_a,run_start,run_start,run_end)
 
     def flush_motion(end):
         if motion_start is not None and end-motion_start >= cfg.motion_seconds:
@@ -475,7 +517,7 @@ def _detect_stream(stream, cfg, stats=None):
                 suppression['fades_suppressed']+=1
                 return
             suppression["motion_segments"] += 1
-            t,a = motion_first
+            t,a,_ = motion_best
             commit(a,t,motion_start,end,"motion_start")
             if cfg.motion_max_pages > 1 and motion_last is not None:
                 t,a = motion_last
@@ -483,6 +525,10 @@ def _detect_stream(stream, cfg, stats=None):
 
     last_t = None
     for t,raw in stream:
+        sample_count+=1
+        if progress:
+            progress.update('扫描去重', t, duration,
+                f'{clock_text(t)}/{clock_text(duration)} | 采样 {sample_count} 帧 | 候选 {candidates} | 暂留 {len(index.pages)} 页', span=(0,80))
         if last_t is not None and t < last_t:
             raise ValueError("Thumbnail timestamps are not ordered")
         if cfg.auto_corner_mask and previous is not None:
@@ -500,16 +546,36 @@ def _detect_stream(stream, cfg, stats=None):
                         masks.append(corner_boxes[i])
                         if run_a is not None:
                             run_a = masked(run_a,masks)
-                        page_thumbs[:] = [masked(a,masks) for a in page_thumbs]
-                        hashes[:] = [phash_bits(a) for a in page_thumbs]
+                        old_pages=index.pages
+                        index=PageIndex(cfg,same_page)
+                        for page in old_pages:
+                            page['_thumb']=masked(page['_thumb'],masks)
+                            index.add(page)
             previous = raw.copy()
         elif cfg.auto_corner_mask:
             previous = raw.copy()
         a = masked(raw,masks)
+        # Unchanged samples are common during a lecture pause. They need no
+        # content geometry, component labelling or 64-tile comparisons.
+        marker_changed=run_a is not None and markers_equal(page_marker(run_a,cfg),page_marker(a,cfg)) is False
+        if run_a is not None and np.array_equal(run_a,a) and not marker_changed:
+            context_end=t
+            run_end=t
+            context_previous=a.copy()
+            if motion_start is not None and t-run_start+1/cfg.fps>=cfg.stable_seconds:
+                flush_motion(run_start)
+                motion_start=motion_last=motion_first=motion_best=None
+                motion_sign=None
+                motion_active=motion_reversals=0
+            last_t=t
+            continue
         if motion_context is None:
             motion_context=a.copy()
             context_start=context_end=t
             context_changes=0
+            context_states=[(a.copy(),cv2.resize(a,(32,18),interpolation=cv2.INTER_AREA))]
+            context_repeated=False
+            context_graphical=False
             context_best=(t,a.copy(),int(np.count_nonzero(a<cfg.ink_threshold)))
         elif context_same(motion_context,a):
             context_end=t
@@ -518,13 +584,29 @@ def _detect_stream(stream, cfg, stats=None):
                 context_best=(t,a.copy(),ink)
             if context_previous is not None:
                 mad_step,frac_step=metrics(context_previous,a,cfg)
-                if mad_step>cfg.stable_mad or frac_step>cfg.stable_frac:
+                if mad_step>cfg.stable_mad or frac_step>cfg.stable_frac or block_change(context_previous,a,cfg):
                     context_changes+=1
+                    if not context_graphical and getattr(a,'footer',None) is not None:
+                        delta=(cv2.absdiff(context_previous,a)>cfg.pixel_delta).astype(np.uint8)
+                        _,_,parts,_=cv2.connectedComponentsWithStats(delta,8)
+                        context_graphical=bool(np.any((parts[1:,cv2.CC_STAT_HEIGHT]>a.shape[0]*.10)
+                            &(parts[1:,cv2.CC_STAT_WIDTH]>a.shape[1]*.04)
+                            &(parts[1:,cv2.CC_STAT_AREA]>a.size*.0003)))
+                    if not (context_repeated or context_graphical):
+                        descriptor=cv2.resize(a,(32,18),interpolation=cv2.INTER_AREA)
+                        if any(cv2.absdiff(descriptor,d).mean()<.75 and same_page(old,a,cfg)
+                               for old,d in context_states[:-1]):
+                            context_repeated=True
+                        context_states.append((a.copy(),descriptor))
+                        if len(context_states)>64:context_states.pop(0)
         else:
             close_context()
             motion_context=a.copy()
             context_start=context_end=t
             context_changes=0
+            context_states=[(a.copy(),cv2.resize(a,(32,18),interpolation=cv2.INTER_AREA))]
+            context_repeated=False
+            context_graphical=False
             context_best=(t,a.copy(),int(np.count_nonzero(a<cfg.ink_threshold)))
         context_previous=a.copy()
         if run_a is None:
@@ -532,12 +614,12 @@ def _detect_stream(stream, cfg, stats=None):
             last_t=t
             continue
         mad,frac = metrics(run_a,a,cfg)
-        stable = mad <= cfg.stable_mad and frac <= cfg.stable_frac and not block_change(run_a,a,cfg)
+        stable = not marker_changed and mad <= cfg.stable_mad and frac <= cfg.stable_frac and not block_change(run_a,a,cfg)
         if stable:
             run_end=t
             if motion_start is not None and t-run_start+1/cfg.fps>=cfg.stable_seconds:
                 flush_motion(run_start)
-                motion_start=motion_last=motion_first=None
+                motion_start=motion_last=motion_first=motion_best=None
                 motion_sign=None
                 motion_active=motion_reversals=0
         else:
@@ -564,12 +646,24 @@ def _detect_stream(stream, cfg, stats=None):
                 motion_reversals+=int(np.count_nonzero(active & (motion_sign!=0) & (sign!=motion_sign)))
                 motion_sign[active]=sign[active]
             motion_last=(t,a.copy())
+            sharpness=float(cv2.Laplacian(a,cv2.CV_32F).var())
+            if motion_best is None or sharpness>motion_best[2]:
+                # A transition's first sample is often a faint blend. Keep the
+                # sharpest observed source frame, with its own exact timestamp.
+                motion_best=(t,a.copy(),sharpness)
             run_a,run_start,run_end=a.copy(),t,t
         last_t=t
     if run_a is not None:
         flush_motion(run_start)
         flush_run()
     close_context()
+    pages=index.pages
+    page_thumbs=[p['_thumb'] for p in pages]
+    suppression.update(global_duplicates=index.duplicates,builds_replaced=index.replaced)
+    if stats is not None:
+        stats['page_match_comparisons']=index.comparisons
+        stats['animation_variants_suppressed']=index.variants
+        stats['page_matches']=index.events
     # Slow looping GIFs can have one-second pauses. Continuous-motion detection
     # alone treats those pauses as static pages. Group only ranges with repeated
     # motion AND unchanged surrounding text, then cap representatives globally.
@@ -585,7 +679,7 @@ def _detect_stream(stream, cfg, stats=None):
     remove=set()
     for c in clusters:
         indices=[i for i,p in enumerate(pages) if context_same(page_thumbs[i],c['thumb'])
-                 ]
+                 and any(lo<=p.get('last_seen',p['end']) and p['first_seen']<=hi for lo,hi in c['ranges'])]
         indices.sort(key=lambda i:pages[i]['timestamp'])
         keep=indices[:1]+indices[-1:] if cfg.motion_max_pages>1 else indices[:1]
         if indices:
@@ -613,7 +707,7 @@ def _detect_stream(stream, cfg, stats=None):
     return sorted(pages,key=lambda p:p["first_seen"])
 
 
-def detect_stream(stream,cfg,stats=None):
+def detect_stream(stream,cfg,stats=None,progress=None,duration=0):
     """Observe sustained broad motion independently of slide/global hash logic.
 
     Bounded frame memory: first and sharpest actually observed frames per run.
@@ -661,7 +755,7 @@ def detect_stream(stream,cfg,stats=None):
             yield t,raw
         if previous is not None:close(state.get('quiet') if state.get('quiet') is not None else previous[0]+1/cfg.fps)
 
-    pages=_detect_stream(observe(),cfg,stats)
+    pages=_detect_stream(observe(),cfg,stats,progress,duration)
     removed=[];public_segments=[]
     for index,s in enumerate(segments):
         keep=[]
@@ -691,7 +785,13 @@ def detect_stream(stream,cfg,stats=None):
             stats['removed'].append(dict(p,reason='other_not_stable'))
             continue
         p['analysis_thumb']=base64.b64encode(cv2.imencode('.png',a)[1]).decode('ascii')
+        if getattr(a,'footer',None) is not None:
+            p['footer_thumb']=base64.b64encode(cv2.imencode('.png',a.footer)[1]).decode('ascii')
         final.append(p)
+    if progress:
+        count=sum(p['category']=='slide' for p in final)
+        progress.update('扫描去重',duration,duration,
+            f'{clock_text(duration)}/{clock_text(duration)} | 课件 {count} 页 | 其他画面 {len(final)-count} 页',span=(0,80),force=True)
     return sorted(final,key=lambda p:p['first_seen'])
 
 
@@ -775,19 +875,19 @@ def segment_stream(paths,cfg,workers=4):
             pending.append(pool.submit(_segment_task,path))
 
 
-def detect_pages(path,profile="balanced",config=None,stats=None,segments=None):
+def detect_pages(path,profile="balanced",config=None,stats=None,segments=None,progress=None):
     cfg=config or profile_config(profile)
     cv2.setNumThreads(1)
     if stats is not None:
         stats["config"]=asdict(cfg)
     if segments is not None:
-        return detect_stream(segment_stream(segments,cfg),cfg,stats)
+        return detect_stream(segment_stream(segments,cfg),cfg,stats,progress,probe(path)['duration'] if progress else 0)
     if cfg.decoder == "keyframes":
-        return detect_stream(key_thumbnails(path,cfg,stats),cfg,stats)
+        return detect_stream(key_thumbnails(path,cfg,stats),cfg,stats,progress,probe(path)['duration'] if progress else 0)
     if cfg.decoder in ("hybrid","hybrid_ffmpeg"):
         return detect_hybrid(path,replace(cfg,decoder="cpu"),stats,
                              key_backend='ffmpeg' if cfg.decoder=='hybrid_ffmpeg' else 'pyav')
-    return detect_stream(thumbnails(path,cfg,stats=stats),cfg,stats)
+    return detect_stream(thumbnails(path,cfg,stats=stats),cfg,stats,progress,probe(path)['duration'] if progress else 0)
 
 
 def native_chunk_stream(path,cfg):
@@ -797,8 +897,13 @@ def native_chunk_stream(path,cfg):
     Source PTS and one parent detector state handle every interval boundary.
     """
     info=probe(path);duration=info['duration']
-    jobs=iter((float(lo),min(duration,float(lo)+cfg.native_chunk_seconds))
-              for lo in np.arange(0,duration,cfg.native_chunk_seconds))
+    starts=[float(lo) for lo in np.arange(0,duration,cfg.native_chunk_seconds)]
+    # Container duration can exceed the final video PTS by a few milliseconds.
+    # Keep a tiny tail in the previous decode job instead of launching an empty
+    # FFmpeg process that fails with "Decoder produced no thumbnails".
+    if len(starts)>1 and duration-starts[-1]<1/cfg.fps:
+        starts.pop()
+    jobs=iter(zip(starts,starts[1:]+[duration]))
     def decode(bounds):
         lo,hi=bounds
         return list(thumbnails(path,cfg,start=lo,end=hi,video_info=info))
@@ -817,11 +922,11 @@ def native_chunk_stream(path,cfg):
             except StopIteration:pass
 
 
-def detect_native(path,profile='balanced',config=None,stats=None,segments=None):
+def detect_native(path,profile='balanced',config=None,stats=None,segments=None,progress=None):
     cfg=config or profile_config(profile);cv2.setNumThreads(1)
     if stats is not None:stats.update(config=asdict(cfg),native_source='ts_files' if segments else 'mp4_time_intervals')
     return detect_stream(segment_stream(segments,cfg,cfg.native_workers) if segments
-                         else native_chunk_stream(path,cfg),cfg,stats)
+                         else native_chunk_stream(path,cfg),cfg,stats,progress,probe(path)['duration'] if progress else 0)
 
 
 def discover_segments(path):
@@ -833,7 +938,7 @@ def discover_segments(path):
     return sorted(paths,key=lambda p:int(p.stem))
 
 
-def write_pages(path,output_dir,pages,cfg,stats=None):
+def write_pages(path,output_dir,pages,cfg,stats=None,progress=None,progress_offset=0,progress_total=None):
     """One accurate input seek per final page, bounded parallel decode/JPEG encode."""
     info=probe(path)
     w,h=info["width"],info["height"]
@@ -876,9 +981,18 @@ def write_pages(path,output_dir,pages,cfg,stats=None):
         tmp.replace(dest)
         return filename
 
-    # executor.map is ordered; only worker-count full-size images are in flight.
+    # Completion order drives progress; filenames and page order remain stable.
+    files=[None]*len(pages)
+    total=progress_total if progress_total is not None else len(pages)
+    if progress:
+        progress.update('保存图片',progress_offset,total,f'{progress_offset}/{total} 页',span=(80,100),force=True)
     with ThreadPoolExecutor(max_workers=cfg.seek_workers) as pool:
-        files=list(pool.map(one,enumerate(pages)))
+        pending={pool.submit(one,item):item[0] for item in enumerate(pages)}
+        for done,future in enumerate(as_completed(pending),1):
+            files[pending[future]]=future.result()
+            if progress:
+                saved=progress_offset+done
+                progress.update('保存图片',saved,total,f'{saved}/{total} 页',span=(80,100),force=saved==total)
     # Clean only this extractor's exact generated filenames, after all seeks
     # succeeded. Other jpgs and other video stems in the output dir are untouched.
     import re
@@ -892,13 +1006,13 @@ def write_pages(path,output_dir,pages,cfg,stats=None):
     return len(files)
 
 
-def write_split_pages(path,output_dir,pages,cfg,stats=None):
+def write_split_pages(path,output_dir,pages,cfg,stats=None,progress=None):
     stats=stats if stats is not None else {}
     primary=[p for p in pages if p.get('category','slide')=='slide']
     others=[p for p in pages if p.get('category')=='other']
     one={};two={}
-    count=write_pages(path,output_dir,primary,cfg,one)
-    write_pages(path,Path(output_dir)/OTHER_DIR,others,cfg,two)
+    count=write_pages(path,output_dir,primary,cfg,one,progress,0,len(pages))
+    write_pages(path,Path(output_dir)/OTHER_DIR,others,cfg,two,progress,count,len(pages))
     for p,f in zip(primary,one['output_files']):p['output_file']=f
     for p,f in zip(others,two['output_files']):p['output_file']=OTHER_DIR+'/'+f
     stats.update(output_files=one['output_files'],other_output_files=two['output_files'],
@@ -906,16 +1020,74 @@ def write_split_pages(path,output_dir,pages,cfg,stats=None):
     return count
 
 
-def extract_stable(path,output_dir,profile="balanced",config=None,engine='stable',segments=None):
+def extraction_signature(path,profile='balanced',config=None,engine='ts_parallel_native',segments=None):
+    cfg = config or profile_config(profile)
+    def source(p):
+        p = Path(p).resolve()
+        stat = p.stat()
+        return dict(path=str(p), size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    if segments is None and engine == 'ts_parallel_native':
+        segments = discover_segments(path)
+    manifest = dict(version=PIPELINE_VERSION, source=source(path), profile=profile,
+                    config=asdict(cfg), engine=engine,
+                    segments=[source(p) for p in segments] if segments is not None else None)
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+def extraction_is_current(path,output_dir,profile='balanced',config=None,
+                          engine='ts_parallel_native',pptx_path=None,*,document_path=None):
+    """Reuse only results produced by this algorithm for this exact source/config."""
+    try:
+        metadata = json.loads((Path(output_dir) / 'extraction.json').read_text(encoding='utf-8'))
+        expected = extraction_signature(path, profile, config, engine)
+        if metadata.get('signature') != expected:
+            return False
+        files = metadata.get('output_files')
+        if not isinstance(files, list) or not all((Path(output_dir) / f).is_file() for f in files):
+            return False
+        document = document_path if document_path is not None else pptx_path
+        if document is not None:
+            document = Path(document)
+            stat = document.stat()
+            if metadata.get('export') != dict(signature=expected, filename=document.name,
+                    size=stat.st_size, mtime_ns=stat.st_mtime_ns):
+                return False
+        return True
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def record_document_export(output_dir,document_path):
+    """Commit the cache receipt only after the exported document was saved."""
+    metadata_path = Path(output_dir) / 'extraction.json'
+    metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
+    document = Path(document_path)
+    stat = document.stat()
+    metadata['export'] = dict(signature=metadata['signature'], filename=document.name,
+                             size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    temp = metadata_path.with_suffix('.json.tmp')
+    temp.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding='utf-8')
+    temp.replace(metadata_path)
+
+
+def record_pptx_export(output_dir,pptx_path):
+    """Compatibility for callers that still explicitly export a PPTX."""
+    record_document_export(output_dir,pptx_path)
+
+
+def extract_stable(path,output_dir,profile="balanced",config=None,engine='stable',segments=None,progress_callback=None):
     cfg=config or profile_config(profile)
-    stats={"profile":profile}
+    progress=SlideProgress(progress_callback)
+    progress.update('扫描去重',0,1,f'准备读取 {Path(path).name}',span=(0,80),force=True)
+    stats={"profile":profile,"pipeline_version":PIPELINE_VERSION,
+           "signature":extraction_signature(path,profile,cfg,engine,segments)}
     t0=time.perf_counter()
     if engine=='ts_parallel_native':
-        pages=detect_native(path,profile,cfg,stats,segments or discover_segments(path))
-    else:pages=detect_pages(path,profile,cfg,stats,segments)
+        pages=detect_native(path,profile,cfg,stats,segments or discover_segments(path),progress)
+    else:pages=detect_pages(path,profile,cfg,stats,segments,progress)
     stats["detect_wall_s"]=time.perf_counter()-t0
     t1=time.perf_counter()
-    count=write_split_pages(path,output_dir,pages,cfg,stats)
+    count=write_split_pages(path,output_dir,pages,cfg,stats,progress)
     stats["write_wall_s"]=time.perf_counter()-t1
     stats["total_wall_s"]=time.perf_counter()-t0
     stats["pages"]=pages
@@ -939,7 +1111,8 @@ class SlideStream:
         self.cfg=config or profile_config(profile)
         cv2.setNumThreads(1)
         self.video_path=Path(video_path) if video_path else None
-        self.stats={'profile':profile,'config':asdict(self.cfg),'sources':[]}
+        self.stats={'profile':profile,'config':asdict(self.cfg),'sources':[],
+                    'pipeline_version':PIPELINE_VERSION}
         self._queue=queue.Queue(maxsize=32)
         self._offset=0.;self._sources=[];self._error=None;self._pages=None
         self._last_bucket=-1

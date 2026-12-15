@@ -2,12 +2,12 @@
 批量后处理器 - 统一处理下载的课程视频
 功能：
 1. GPU 音频转录（faster-whisper）
-2. GPU 课件提取（FFmpeg scene detection）
+2. 课件提取与 PDF 导出
 3. 可单独或组合使用
 
 加固点（2026-04 补充）：
 - collect_videos 过滤损坏 mp4（<1MB 或时长<30s）, 防止流水线迫件
-- batch_extract_slides 在 PPT 提取失败时生成占位 pptx，避免 watchdog 死循环
+- PDF 成功保存后才记录完成；失败写入标记以便重试
 - batch_extract_slides / batch_transcribe_videos 单视频崩溃雔离, 不拖败整个课程
 """
 import os
@@ -58,23 +58,6 @@ def _is_video_healthy(path: str) -> bool:
             return False
         return True
     except Exception:
-        return False
-
-
-def _make_placeholder_pptx(pptx_path: str, video_name: str, reason: str) -> bool:
-    """生成单页占位 pptx，表示 PPT 提取已尝试但不可行。"""
-    try:
-        from pptx import Presentation
-        os.makedirs(os.path.dirname(pptx_path), exist_ok=True)
-        prs = Presentation()
-        slide = prs.slides.add_slide(prs.slide_layouts[1])
-        slide.shapes.title.text = video_name
-        slide.placeholders[1].text = f"PPT 提取失败: {reason}\n请查看转录文本。"
-        prs.save(pptx_path)
-        print(f"  已生成占位 pptx: {pptx_path}")
-        return True
-    except Exception as e:
-        print(f"  占位 pptx 生成失败: {e}")
         return False
 
 
@@ -141,22 +124,34 @@ def batch_extract_slides(
             break
         video_name = Path(video_path).stem
         slide_dir = os.path.join(output_dir, video_name)
-        pptx_path = os.path.join(output_dir, f"{video_name}.pptx")
+        pdf_path = os.path.join(output_dir, f"{video_name}.pdf")
+        def file_progress(current, total, msg, span=(0,100), idx=i):
+            fraction=min(1.0,max(0.0,current/total)) if total else 0.0
+            file_percent=span[0]+fraction*(span[1]-span[0])
+            if progress_callback:
+                overall=(idx+file_percent/100)/len(mp4_files)*100
+                progress_callback(overall,100,f'[{idx+1}/{len(mp4_files)}] {video_name} | {msg}')
 
         print(f"\n{'=' * 60}")
         print(f"[{i + 1}/{len(mp4_files)}] {video_name}")
         print(f"{'=' * 60}")
 
-        if os.path.exists(pptx_path):
-            print(f"  已存在 PPT，跳过")
+        reusable = os.path.exists(pdf_path) and not os.path.exists(pdf_path + '.failed')
+        if reusable and engine in ('stable', 'ts_parallel_native'):
+            from slide_pipeline import extraction_is_current
+            reusable = extraction_is_current(
+                video_path, slide_dir, profile, config, engine, document_path=pdf_path)
+            if not reusable:
+                print('  提取算法、参数或源视频已更新，重新生成课件')
+        if reusable:
+            print(f"  已存在有效 PDF，跳过")
+            file_progress(100,100,'课件已完成，复用现有结果')
             results.append({"name": video_name, "status": "跳过", "slides": 0, "elapsed": 0})
             continue
 
         start = time.time()
         try:
-            if progress_callback:
-                overall = int(i / len(mp4_files) * 100)
-                progress_callback(overall, 100, f"[{i+1}/{len(mp4_files)}] 提取课件: {video_name[:30]}...")
+            file_progress(0,100,'开始提取课件')
 
             count = extractor.extract_slides(
                 video_path, slide_dir,
@@ -166,43 +161,39 @@ def batch_extract_slides(
                 profile=profile,
                 engine=engine,
                 config=config,
+                progress_callback=lambda c,t,m:file_progress(c,t,m,(0,85)),
             )
-            if count > 0:
-                pptx_result = extractor.create_pptx(slide_dir, pptx_path)
-                # 2026-10-20 codex复核：create_pptx 可能静默返回 None（缺依赖/无图），
-                # 不验证就报成功 = 师弟"提取不了PPT却无报错"的路径之一
-                if not pptx_result or not os.path.exists(pptx_path) or os.path.getsize(pptx_path) < 1024:
-                    raise RuntimeError(f"PPT生成异常(create_pptx={pptx_result!r})")
-                # 同步导出 PDF (pptx 路径后缀换成 .pdf), 失败不影响主流程
+            if count <= 0:
+                raise RuntimeError("未检测到可导出的课件页，请检查视频内容")
+            import pdf_export
+            pdf_result = pdf_export.create_pdf(slide_dir, pdf_path,
+                progress_callback=lambda c,t,m:file_progress(c,t,m,(85,99)))
+            if not pdf_result or not os.path.exists(pdf_path) or os.path.getsize(pdf_path) < 100:
+                raise RuntimeError(f"PDF生成异常(create_pdf={pdf_result!r})")
+
+            if engine in ('stable', 'ts_parallel_native'):
+                from slide_pipeline import record_document_export
+                record_document_export(slide_dir, pdf_path)
+            total_slides += count
+            status = f"成功({count}页 PDF)"
+            for failed in (pdf_path + '.failed', str(Path(pdf_path).with_suffix('.pptx')) + '.failed'):
                 try:
-                    import pdf_export
-                    pdf_export.create_pdf(slide_dir, str(Path(pptx_path).with_suffix('.pdf')))
-                except Exception as e:
-                    print(f"PDF 导出失败(不影响PPT): {e}")
-                total_slides += count
-                status = f"成功({count}张)"
-                try:
-                    os.remove(pptx_path + ".failed")
-                except OSError:
+                    os.remove(failed)
+                except FileNotFoundError:
                     pass
-            else:
-                # 无场景变化 -> 生成占位 pptx, 避免下次重复处理
-                _make_placeholder_pptx(pptx_path, video_name, "无场景变化")
-                status = "占位(无场景)"
 
             # Other screens are useful study material, kept out of slide decks.
             from screen_content import OTHER_DIR
             other_dir=Path(slide_dir)/OTHER_DIR
             if any(other_dir.glob('*.jpg')):
-                # 2026-10-20 codex复核：此 PDF 失败绝不能落进外层 except —— 那会用
-                # 占位 pptx 覆盖刚刚成功的 PPT
                 try:
-                    import pdf_export
-                    pdf_export.create_pdf(str(other_dir),str(Path(slide_dir)/(OTHER_DIR+'.pdf')))
+                    pdf_export.create_pdf(str(other_dir),str(Path(slide_dir)/(OTHER_DIR+'.pdf')),
+                        progress_callback=lambda c,t,m:file_progress(c,t,'其他画面 '+m,(99,100)))
                 except Exception as e:
-                    print(f"  其他画面PDF导出失败(不影响PPT): {e}")
+                    print(f"  其他画面PDF导出失败(主课件PDF已保存): {e}")
 
             elapsed = time.time() - start
+            file_progress(100,100,f'完成：{count} 页 | 用时 {elapsed:.0f} 秒')
             results.append({"name": video_name, "status": status, "slides": count, "elapsed": elapsed})
 
         except Exception as e:
@@ -210,10 +201,8 @@ def batch_extract_slides(
             import traceback
             print(f"  失败: {e}")
             traceback.print_exc()
-            # 2026-10-20 codex复核：失败不再生成占位 pptx —— 占位会阻断下次重试
-            # （师弟升级后永远不重新提取的路径）。改写 .failed 标记，下轮自动重试。
             try:
-                with open(pptx_path + ".failed", "w", encoding="utf-8") as f:
+                with open(pdf_path + ".failed", "w", encoding="utf-8") as f:
                     f.write(f"{type(e).__name__}: {e}\n")
             except OSError:
                 pass

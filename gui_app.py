@@ -4,7 +4,7 @@
 新增：多线程自适应下载、Watchdog监控、关键帧提取等功能
 
 通过入口脚本注入 YHKT_EDITION=simple|full 切换简易版 / 完整版。
-简易版隐藏后处理工具入口，并按需懒加载 PPT/Whisper 模块。
+简易版隐藏后处理工具入口，并按需懒加载课件/Whisper 模块。
 """
 
 import customtkinter as ctk
@@ -1840,7 +1840,7 @@ class PostProcessFrame(ctk.CTkFrame):
 
         self.do_slides_var = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(
-            func_frame, text="课件/PPT 提取 (FFmpeg GPU)", variable=self.do_slides_var,
+            func_frame, text="课件提取（PDF）", variable=self.do_slides_var,
         ).grid(row=0, column=1, padx=15, pady=10)
 
         self.do_transcribe_var = ctk.BooleanVar(value=True)
@@ -2084,16 +2084,22 @@ class PostProcessFrame(ctk.CTkFrame):
                 # 改为最快 150ms 一次；日志最快 2s 一条。
                 last_ui = [0.0]
                 last_log = [0.0]
+                last_stage = [None]
 
                 def gui_progress(current, total, msg):
                     now = time.monotonic()
-                    if now - last_ui[0] >= 0.15:
+                    # Phase changes and completion must survive throttling, even
+                    # for short exports that finish within one refresh interval.
+                    stage = msg.rsplit(' | [',1)[-1].split(']',1)[0] if ' | [' in msg else None
+                    force = stage != last_stage[0] or current >= total > 0
+                    if force or now - last_ui[0] >= 0.15:
                         last_ui[0] = now
                         post(lambda: self.progress_bar.set(current / total if total > 0 else 0))
                         post(lambda m=msg: self.progress_label.configure(text=m))
-                        if now - last_log[0] >= 2.0:
+                        if force or now - last_log[0] >= 2.0:
                             last_log[0] = now
                             post(lambda m=msg: self._log(m))
+                        last_stage[0] = stage
 
                 results = batch_process.batch_process_all(
                     input_dir,
@@ -2112,8 +2118,8 @@ class PostProcessFrame(ctk.CTkFrame):
                 # 师弟"提取不了却以为成功"的直接来源）
                 slide_results = results.get("slides", [])
                 transcript_results = results.get("transcripts", [])
-                slide_ok = sum(1 for r in slide_results if "成功" in r.get("status", ""))
-                trans_ok = sum(1 for r in transcript_results if "成功" in r.get("status", ""))
+                slide_ok = sum(1 for r in slide_results if "成功" in r.get("status", "") or r.get("status") == "跳过")
+                trans_ok = sum(1 for r in transcript_results if "成功" in r.get("status", "") or r.get("status") == "跳过")
                 slide_fail = [r for r in slide_results if "失败" in r.get("status", "")]
 
                 summary = f"处理完成! 课件: {slide_ok}/{len(slide_results)}, 转录: {trans_ok}/{len(transcript_results)}"
@@ -2134,8 +2140,8 @@ class PostProcessFrame(ctk.CTkFrame):
                 post(lambda e=e: messagebox.showerror(
                     "依赖缺失",
                     f"缺少必要的库: {e}\n\n"
-                    "请在 GPU 环境中安装:\n"
-                    "pip install faster-whisper tqdm imagehash python-pptx"
+                    "请安装所需依赖:\n"
+                    "pip install faster-whisper tqdm imagehash Pillow opencv-python-headless"
                 ))
             except Exception as e:
                 tb = traceback.format_exc()
