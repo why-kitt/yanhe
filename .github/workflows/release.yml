@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag, for example v2026.12.15
+        description: Release tag, for example v1.0 or v2026.12.15
         required: true
         type: string
 
@@ -24,8 +24,8 @@ jobs:
             echo "Releases are restricted to why-kitt/yanhe; got $RELEASE_REPOSITORY" >&2
             exit 1
           fi
-          if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]; then
-            echo "Invalid release tag: $RELEASE_TAG (expected vX.Y.Z)" >&2
+          if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+(\.[0-9]+)?([.-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "Invalid release tag: $RELEASE_TAG (expected vX.Y or vX.Y.Z)" >&2
             exit 1
           fi
 
