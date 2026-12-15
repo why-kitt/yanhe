@@ -33,6 +33,8 @@ jobs:
     needs: validate
     runs-on: windows-latest
     timeout-minutes: 120
+    env:
+      PYTHONUTF8: "1"
     permissions:
       contents: read
     steps:
